@@ -38,6 +38,7 @@ from dataclasses import dataclass
 
 PROTOCOL_VERSION = 1
 DEFAULT_PORT = 42424
+DEFAULT_LOCK_PORT = 42425  # TCP, localhost: single-instance lock + "is a bridge running?" probe
 PROGIDS = ("TDxInput.Device", "TDxInput.Device.1")
 HID_VENDOR_IDS = (0x256F, 0x046D)  # 3Dconnexion (new), Logitech (legacy devices)
 HID_USAGE_PAGE_GENERIC = 0x01
@@ -50,6 +51,58 @@ def log(msg: str) -> None:
 
 def err(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def acquire_single_instance(lock_port: int):
+    """One bridge per machine: hold a localhost TCP port for our lifetime.
+
+    Returns the listening socket, or None when another bridge already holds it.
+    Editors probe this port to know a bridge is running and reuse it.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: refuse any port sharing
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        s.bind(("127.0.0.1", lock_port))
+        s.listen(socket.SOMAXCONN)
+    except OSError:
+        s.close()
+        return None
+    s.setblocking(False)
+    return s
+
+
+def drain_probes(lock_sock) -> None:
+    # Accept and drop editor probes so the backlog never fills up.
+    while True:
+        try:
+            conn, _ = lock_sock.accept()
+        except (BlockingIOError, OSError):
+            return
+        conn.close()
+
+
+def process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    import os
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def clamp(v: float, lo: float = -1.0, hi: float = 1.0) -> float:
@@ -401,6 +454,10 @@ def main() -> int:
                         help="Shortcut for --backend fake")
     parser.add_argument("--verbose", action="store_true", help="Print live values to console")
     parser.add_argument("--debug-com", action="store_true", help="Dump COM fields + live raw values, then exit")
+    parser.add_argument("--lock-port", type=int, default=DEFAULT_LOCK_PORT,
+                        help="Localhost TCP port held while running, so only one bridge runs per machine")
+    parser.add_argument("--parent-pid", type=int, default=0,
+                        help="Exit when this process ends (the editor that started the bridge)")
     args = parser.parse_args()
 
     if args.debug_com and args.fake:
@@ -416,6 +473,13 @@ def main() -> int:
     backend = "fake" if args.fake else args.backend
     if args.debug_com:
         backend = "tdx"
+
+    lock_sock = None
+    if not args.debug_com:
+        lock_sock = acquire_single_instance(args.lock_port)
+        if lock_sock is None:
+            log(f"Another SpaceMouse bridge is already running (port {args.lock_port} taken). Exiting.")
+            return 0
 
     if backend == "fake":
         reader = FakeReader()
@@ -460,6 +524,7 @@ def main() -> int:
 
     seq = 0
     last_status = time.time()
+    last_parent_check = 0.0
     try:
         while True:
             try:
@@ -478,6 +543,13 @@ def main() -> int:
                 return 4
 
             now = time.time()
+            if lock_sock is not None:
+                drain_probes(lock_sock)
+            if args.parent_pid and now - last_parent_check > 1.0:
+                last_parent_check = now
+                if not process_alive(args.parent_pid):
+                    log(f"Parent process {args.parent_pid} is gone. Stopping.")
+                    return 0
             if args.verbose and not packet.is_idle():
                 log(f"seq={seq} T=({packet.tx:+.2f},{packet.ty:+.2f},{packet.tz:+.2f}) "
                     f"R=({packet.rx:+.2f},{packet.ry:+.2f},{packet.rz:+.2f}) btn={packet.buttons:#010x}")

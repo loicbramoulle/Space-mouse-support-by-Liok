@@ -35,6 +35,8 @@ var smoothing_spin: SpinBox
 var speed_scale_label: Label
 var bridge_status_label: Label
 var bridge_pid: int = -1
+var _shared_bridge := false  # a bridge started by someone else is feeding us
+const BRIDGE_LOCK_PORT := 42425  # must match DEFAULT_LOCK_PORT in spacemouse_udp_bridge.py
 var _bridge_poll_accum: float = 0.0
 var axis_bars: Dictionary = {}
 var axis_labels: Dictionary = {}
@@ -42,6 +44,9 @@ var _editor_camera_candidate: Camera3D = null
 
 
 func _enter_tree() -> void:
+	# --headless / --import runs (agents, CI, exports): no dock, no UDP bind, no bridge.
+	if _is_headless():
+		return
 	var script_dir: String = (get_script() as Script).resource_path.get_base_dir()
 	var receiver_script: Script = load(script_dir + "/spacemouse_receiver.gd")
 	receiver = receiver_script.new()
@@ -392,11 +397,39 @@ func _bridge_script_path() -> String:
 	return ""
 
 
+func _is_headless() -> bool:
+	# --headless and --import runs (agents, CI) must never start a bridge.
+	return DisplayServer.get_name() == "headless"
+
+
+func _bridge_alive() -> bool:
+	# A running bridge holds BRIDGE_LOCK_PORT (TCP, localhost) for its whole life,
+	# whoever started it: another editor, a .bat, the exe by hand.
+	var peer := StreamPeerTCP.new()
+	if peer.connect_to_host("127.0.0.1", BRIDGE_LOCK_PORT) != OK:
+		return false
+	var deadline := Time.get_ticks_msec() + 250
+	while Time.get_ticks_msec() < deadline:
+		peer.poll()
+		var st := peer.get_status()
+		if st == StreamPeerTCP.STATUS_CONNECTED:
+			peer.disconnect_from_host()
+			return true
+		if st == StreamPeerTCP.STATUS_ERROR or st == StreamPeerTCP.STATUS_NONE:
+			return false
+		OS.delay_msec(5)
+	peer.disconnect_from_host()
+	return false
+
+
+func _show_shared_bridge() -> void:
+	_shared_bridge = true
+	if bridge_status_label:
+		bridge_status_label.text = "bridge: running (shared, started elsewhere)"
+
+
 func _autostart_bridge() -> void:
-	# Skip if a bridge is already feeding us packets (started manually).
-	if receiver and not receiver.last_packet.is_empty() and receiver.get_packet_age_msec() < 2000:
-		if bridge_status_label:
-			bridge_status_label.text = "bridge: running (external)"
+	if _is_headless():
 		return
 	_start_bridge()
 
@@ -404,10 +437,17 @@ func _autostart_bridge() -> void:
 func _start_bridge() -> void:
 	if bridge_pid > 0 and OS.is_process_running(bridge_pid):
 		return
+	# One bridge per machine: reuse the one already running.
+	if _bridge_alive():
+		_show_shared_bridge()
+		return
+	_shared_bridge = false
+	# The bridge exits by itself if this editor dies without calling _exit_tree.
+	var args := PackedStringArray(["--parent-pid", str(OS.get_process_id())])
 	# No console window: create_process defaults to open_console = false.
 	var exe_path := _bridge_exe_path()
 	if exe_path != "":
-		bridge_pid = OS.create_process(exe_path, PackedStringArray())
+		bridge_pid = OS.create_process(exe_path, args)
 		if bridge_pid > 0:
 			bridge_status_label.text = "bridge: running (hidden, pid %d)" % bridge_pid
 			return
@@ -415,11 +455,11 @@ func _start_bridge() -> void:
 	if script_path == "":
 		bridge_status_label.text = "bridge: script not found (keep the bin and python_bridge folders inside the addon folder)"
 		return
-	bridge_pid = OS.create_process("py", PackedStringArray(["-3", script_path]))
+	bridge_pid = OS.create_process("py", PackedStringArray(["-3", script_path]) + args)
 	if bridge_pid <= 0:
-		bridge_pid = OS.create_process("python", PackedStringArray([script_path]))
+		bridge_pid = OS.create_process("python", PackedStringArray([script_path]) + args)
 	if bridge_pid <= 0:
-		bridge_pid = OS.create_process("python3", PackedStringArray([script_path]))
+		bridge_pid = OS.create_process("python3", PackedStringArray([script_path]) + args)
 	if bridge_pid > 0:
 		bridge_status_label.text = "bridge: running (hidden, pid %d)" % bridge_pid
 	else:
@@ -427,6 +467,7 @@ func _start_bridge() -> void:
 
 
 func _stop_bridge() -> void:
+	_shared_bridge = false
 	if bridge_pid <= 0:
 		return
 	if OS.get_name() == "Windows":
@@ -440,9 +481,21 @@ func _stop_bridge() -> void:
 
 
 func _update_bridge_status() -> void:
+	if _shared_bridge and bridge_pid <= 0:
+		# Using another editor's bridge: take over when that editor closes.
+		if not _bridge_alive():
+			_shared_bridge = false
+			if autostart_check and autostart_check.button_pressed and not _is_headless():
+				_start_bridge()
+			elif bridge_status_label:
+				bridge_status_label.text = "bridge: stopped (the shared one closed)"
+		return
 	if bridge_pid > 0 and not OS.is_process_running(bridge_pid):
 		bridge_pid = -1
-		if _bridge_exe_path() != "":
+		if _bridge_alive():
+			# Lost the start race with another editor: it exited on purpose.
+			_show_shared_bridge()
+		elif _bridge_exe_path() != "":
 			bridge_status_label.text = "bridge: exited right away - check that bin/spacemouse_bridge.exe is not blocked by your antivirus, then press Start bridge"
 		else:
 			bridge_status_label.text = "bridge: exited right away - run python_bridge/install_requirements.bat once, then press Start bridge"

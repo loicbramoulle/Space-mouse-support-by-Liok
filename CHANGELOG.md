@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3 — 2026-12-06
+
+- One bridge per machine: the bridge holds localhost TCP port 42425 while it runs; a second copy exits right away.
+- Editors reuse a bridge that is already running (status "shared") and take it over when the editor that started it closes.
+- No bridge from `--headless` or `--import` runs.
+- The bridge stops by itself when the editor that started it ends, even after a crash (`--parent-pid`).
+
 ## 1.0.2 — 2026-10-30
 
 - The bridge now ships as a standalone `bin/spacemouse_bridge.exe`: Python is no longer required.
